@@ -238,7 +238,8 @@ enum Fmt {
         let kb = bytesPerSec / 1024
         if kb < 1000 { return String(format: "%.0fK", kb) }
         let mb = kb / 1024
-        if mb < 1000 { return String(format: "%.1fM", mb) }
+        if mb < 10 { return String(format: "%.1fM", mb) }
+        if mb < 1000 { return String(format: "%.0fM", mb) }
         return String(format: "%.1fG", mb / 1024)
     }
 
@@ -414,6 +415,191 @@ struct DetailView: View {
     }
 }
 
+// MARK: - 메뉴바 이미지 (형광색 레벨 막대)
+
+enum BarImage {
+    struct Gauge {
+        let top: String
+        let bottom: String
+        let levels: [Double]   // 막대 높이 0...1
+        let topFont: NSFont
+        let bottomFont: NSFont
+        let textWidth: CGFloat
+    }
+
+    /// 사용 수준에 따른 형광색: 초록 → 노랑 → 주황 → 빨강
+    static func levelColor(_ level: Double) -> NSColor {
+        switch level {
+        case ..<0.5: return NSColor(srgbRed: 0.22, green: 1.00, blue: 0.08, alpha: 1)
+        case ..<0.75: return NSColor(srgbRed: 1.00, green: 0.94, blue: 0.10, alpha: 1)
+        case ..<0.9: return NSColor(srgbRed: 1.00, green: 0.50, blue: 0.00, alpha: 1)
+        default: return NSColor(srgbRed: 1.00, green: 0.03, blue: 0.30, alpha: 1)
+        }
+    }
+
+    /// 네트워크 속도는 상한이 없어 로그 눈금으로 높이를 정한다 (1 KB/s = 0, 100 MB/s = 1).
+    static func networkLevel(_ bytesPerSec: Double) -> Double {
+        let kb = bytesPerSec / 1024
+        return kb <= 1 ? 0 : min(log10(kb) / 5, 1)
+    }
+
+    static func gauges(for s: Snapshot, cpu: Bool, memory: Bool, network: Bool) -> [Gauge] {
+        let label = NSFont.systemFont(ofSize: 8, weight: .semibold)
+        let value = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        let net = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
+        let valueWidth = ceil(("100%" as NSString).size(withAttributes: [.font: value]).width)
+        let netWidth = ceil(("↓999K" as NSString).size(withAttributes: [.font: net]).width)
+        var result: [Gauge] = []
+        if cpu {
+            result.append(Gauge(top: "CPU", bottom: Fmt.percent(s.cpu), levels: [s.cpu],
+                                topFont: label, bottomFont: value, textWidth: valueWidth))
+        }
+        if memory {
+            result.append(Gauge(top: "RAM", bottom: Fmt.percent(s.memFraction), levels: [s.memFraction],
+                                topFont: label, bottomFont: value, textWidth: valueWidth))
+        }
+        if network {
+            result.append(Gauge(top: "↑" + Fmt.compactRate(s.netUp), bottom: "↓" + Fmt.compactRate(s.netDown),
+                                levels: [networkLevel(s.netDown), networkLevel(s.netUp)],
+                                topFont: net, bottomFont: net, textWidth: netWidth))
+        }
+        return result
+    }
+
+    private static let barWidth: CGFloat = 5
+    private static let barHeight: CGFloat = 16
+    private static let barGap: CGFloat = 2
+    private static let textGap: CGFloat = 3
+    private static let gaugeGap: CGFloat = 9
+    static let height: CGFloat = 22
+
+    static func make(_ gauges: [Gauge], appearance: NSAppearance) -> NSImage {
+        var width: CGFloat = 0
+        for g in gauges {
+            width += CGFloat(g.levels.count) * (barWidth + barGap) - barGap + textGap + g.textWidth
+        }
+        width += CGFloat(max(gauges.count - 1, 0)) * gaugeGap
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+        let image = NSImage(size: NSSize(width: max(width, 1), height: height), flipped: false) { _ in
+            appearance.performAsCurrentDrawingAppearance {
+                var x: CGFloat = 0
+                for g in gauges {
+                    for level in g.levels {
+                        let track = NSRect(x: x, y: (height - barHeight) / 2, width: barWidth, height: barHeight)
+                        let path = NSBezierPath(roundedRect: track, xRadius: 1.5, yRadius: 1.5)
+                        // 형광색이 밝은 메뉴바에서도 보이도록 바탕은 항상 어둡게
+                        (isDark ? NSColor.white.withAlphaComponent(0.16)
+                                : NSColor.black.withAlphaComponent(0.62)).setFill()
+                        path.fill()
+                        let f = min(max(level, 0), 1)
+                        NSGraphicsContext.saveGraphicsState()
+                        path.addClip()
+                        levelColor(f).setFill()
+                        NSRect(x: track.minX, y: track.minY, width: barWidth,
+                               height: max(1.5, barHeight * CGFloat(f))).fill()
+                        NSGraphicsContext.restoreGraphicsState()
+                        x += barWidth + barGap
+                    }
+                    x += textGap - barGap
+                    let lines: [(String, NSFont, CGFloat, NSColor)] = [
+                        (g.top, g.topFont, 11.5, g.topFont.pointSize < 9 ? .secondaryLabelColor : .labelColor),
+                        (g.bottom, g.bottomFont, 0.5, .labelColor),
+                    ]
+                    for (text, font, y, color) in lines {
+                        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+                        let size = (text as NSString).size(withAttributes: attrs)
+                        (text as NSString).draw(at: NSPoint(x: x + g.textWidth - size.width, y: y),
+                                                withAttributes: attrs)
+                    }
+                    x += g.textWidth + gaugeGap
+                }
+            }
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+}
+
+// MARK: - 상세 패널 (메뉴바 아이콘 바로 아래에 직접 배치)
+
+final class DetailPanel {
+    private let panel: NSPanel
+    private let hosting: NSHostingView<DetailView>
+    private var outsideClickMonitor: Any?
+
+    init(monitor: Monitor) {
+        hosting = NSHostingView(rootView: DetailView(monitor: monitor))
+        panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: true)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .popUpMenu
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+
+        let effect = NSVisualEffectView()
+        effect.material = .popover
+        effect.state = .active
+        effect.blendingMode = .behindWindow
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 12
+        effect.layer?.masksToBounds = true
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        effect.addSubview(hosting)
+        NSLayoutConstraint.activate([
+            hosting.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+            hosting.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+            hosting.topAnchor.constraint(equalTo: effect.topAnchor),
+            hosting.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
+        ])
+        panel.contentView = effect
+    }
+
+    var isShown: Bool { panel.isVisible }
+    var frame: NSRect { panel.frame }
+
+    /// 패널이 놓일 위치. 메뉴바 아이콘이 있는 화면에서 아이콘 바로 아래(공간이 없으면 위)에 둔다.
+    static func frame(size: NSSize, anchor: NSRect, visible: NSRect) -> NSRect {
+        let margin: CGFloat = 8, gap: CGFloat = 6
+        var x = anchor.midX - size.width / 2
+        x = max(visible.minX + margin, min(x, visible.maxX - size.width - margin))
+        var y = anchor.minY - gap - size.height
+        if y < visible.minY + margin {
+            let above = anchor.maxY + gap
+            y = above + size.height <= visible.maxY ? above : visible.minY + margin
+        }
+        return NSRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
+    @discardableResult
+    func show(below button: NSStatusBarButton) -> NSRect? {
+        guard let window = button.window else { return nil }
+        let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+        let screen = window.screen ?? NSScreen.screens.first { $0.frame.intersects(anchor) } ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? anchor
+        panel.setFrame(Self.frame(size: hosting.fittingSize, anchor: anchor, visible: visible), display: true)
+        panel.orderFrontRegardless()
+        panel.invalidateShadow()
+        if outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+                self?.close()
+            }
+        }
+        return anchor
+    }
+
+    func close() {
+        panel.orderOut(nil)
+        if let m = outsideClickMonitor {
+            NSEvent.removeMonitor(m)
+            outsideClickMonitor = nil
+        }
+    }
+}
+
 // MARK: - 설정 키
 
 enum Pref {
@@ -429,7 +615,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let defaults = UserDefaults.standard
     private let monitor = Monitor()
     private var statusItem: NSStatusItem!
-    private let popover = NSPopover()
+    private lazy var panel = DetailPanel(monitor: monitor)
     private let menu = NSMenu()
     private var timer: Timer?
 
@@ -437,7 +623,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.register(defaults: [
             Pref.showCPU: true,
             Pref.showMemory: true,
-            Pref.showNetwork: false,
+            Pref.showNetwork: true,
             Pref.interval: 2,
         ])
 
@@ -451,8 +637,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.toolTip = "클릭: 자원 사용현황 · 우클릭: 설정"
         }
 
-        popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: DetailView(monitor: monitor))
+        if CommandLine.arguments.contains("--test-panel") {
+            // 점검용: 패널을 띄우고 아이콘·패널·화면 좌표를 출력한 뒤 종료
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
+                if let button = statusItem.button, let anchor = panel.show(below: button) {
+                    print("icon    \(anchor)")
+                    print("panel   \(panel.frame)")
+                    print("visible \(button.window?.screen?.visibleFrame ?? .zero)")
+                    print("screen  \(button.window?.screen?.frame ?? .zero)")
+                }
+                exit(0)
+            }
+        }
 
         monitor.onUpdate = { [weak self] in self?.updateTitle() }
         monitor.tick()
@@ -469,23 +665,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateTitle() {
         guard let button = statusItem?.button else { return }
-        let s = monitor.snapshot
-        var parts: [String] = []
-        if defaults.bool(forKey: Pref.showCPU) { parts.append("CPU \(Fmt.percent(s.cpu))") }
-        if defaults.bool(forKey: Pref.showMemory) { parts.append("RAM \(Fmt.percent(s.memFraction))") }
-        if defaults.bool(forKey: Pref.showNetwork) {
-            parts.append("↓\(Fmt.compactRate(s.netDown)) ↑\(Fmt.compactRate(s.netUp))")
-        }
-        if parts.isEmpty {
+        let gauges = BarImage.gauges(for: monitor.snapshot,
+                                     cpu: defaults.bool(forKey: Pref.showCPU),
+                                     memory: defaults.bool(forKey: Pref.showMemory),
+                                     network: defaults.bool(forKey: Pref.showNetwork))
+        button.imagePosition = .imageOnly
+        if gauges.isEmpty {
             let image = NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: "자원 사용현황")
             image?.isTemplate = true
             button.image = image
-            button.attributedTitle = NSAttributedString(string: "")
         } else {
-            button.image = nil
-            button.attributedTitle = NSAttributedString(
-                string: parts.joined(separator: "  "),
-                attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)])
+            button.image = BarImage.make(gauges, appearance: button.effectiveAppearance)
         }
     }
 
@@ -493,15 +683,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let event = NSApp.currentEvent
         let wantsMenu = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
         if wantsMenu {
-            popover.performClose(nil)
+            panel.close()
             statusItem.menu = menu
             statusItem.button?.performClick(nil)
             statusItem.menu = nil
-        } else if popover.isShown {
-            popover.performClose(nil)
+        } else if panel.isShown {
+            panel.close()
         } else if let button = statusItem.button {
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            NSApp.activate(ignoringOtherApps: true)
+            panel.show(below: button)
         }
     }
 
@@ -644,6 +833,41 @@ let app = NSApplication.shared
         return false
     }
     return (try? png.write(to: URL(fileURLWithPath: path))) != nil
+}
+
+// 메뉴바 이미지를 PNG로 저장 (점검용): --render-bar <경로>
+if let i = args.firstIndex(of: "--render-bar"), i + 1 < args.count {
+    let scale: CGFloat = 4
+    let rows: [(cpu: Double, mem: Double, down: Double, up: Double)] = [
+        (0.14, 0.62, 30 * 1024, 4 * 1024),
+        (0.58, 0.80, 2.4 * 1024 * 1024, 300 * 1024),
+        (0.83, 0.93, 48 * 1024 * 1024, 9 * 1024 * 1024),
+        (1.00, 0.45, 0, 0),
+    ]
+    let appearances = [NSAppearance(named: .aqua)!, NSAppearance(named: .darkAqua)!]
+    let rowH = BarImage.height + 8, colW: CGFloat = 190
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(colW * 2 * scale),
+                               pixelsHigh: Int(rowH * CGFloat(rows.count) * scale),
+                               bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                               colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    rep.size = NSSize(width: colW * 2, height: rowH * CGFloat(rows.count))
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    for (c, appearance) in appearances.enumerated() {
+        (c == 0 ? NSColor(white: 0.90, alpha: 1) : NSColor(white: 0.13, alpha: 1)).setFill()
+        NSRect(x: CGFloat(c) * colW, y: 0, width: colW, height: rep.size.height).fill()
+        for (r, row) in rows.enumerated() {
+            var s = Snapshot()
+            s.cpuUser = row.cpu; s.memTotal = 1000; s.memApp = UInt64(row.mem * 1000)
+            s.netDown = row.down; s.netUp = row.up
+            let image = BarImage.make(BarImage.gauges(for: s, cpu: true, memory: true, network: true),
+                                      appearance: appearance)
+            image.draw(at: NSPoint(x: CGFloat(c) * colW + 10, y: CGFloat(rows.count - 1 - r) * rowH + 4),
+                       from: .zero, operation: .sourceOver, fraction: 1)
+        }
+    }
+    NSGraphicsContext.current = nil
+    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+    exit(0)
 }
 
 if let i = args.firstIndex(of: "--render"), i + 1 < args.count {
